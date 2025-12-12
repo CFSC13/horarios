@@ -1,0 +1,203 @@
+* {
+    box-sizing: border-box;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}
+
+body {
+    margin: 0;
+    background: #f4f4f8;
+    color: #222;
+}
+
+.topbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 0.75rem 1rem;
+    background: #283593;
+    color: #fff;
+    flex-wrap: wrap;
+}
+
+.topbar h1 {
+    font-size: 1rem;
+    margin: 0;
+}
+
+.topbar-right {
+    display: flex;
+    gap: 0.5rem;
+    align-items: center;
+    font-size: 0.9rem;
+}
+
+.topbar-right span {
+    margin-right: 0.5rem;
+}
+
+.container {
+    max-width: 1100px;
+    margin: 1rem auto 2rem;
+    padding: 0 1rem;
+}
+
+.section h2 {
+    margin-top: 0;
+}
+
+.btn-link,
+.btn-primary,
+.btn-secondary,
+.btn-danger {
+    display: inline-block;
+    padding: 0.35rem 0.7rem;
+    border-radius: 4px;
+    font-size: 0.85rem;
+    text-decoration: none;
+    border: none;
+    cursor: pointer;
+}
+
+.btn-link {
+    background: transparent;
+    color: #bbdefb;
+}
+
+.btn-link.btn-danger {
+    color: #ffcdd2;
+}
+
+.btn-primary {
+    background: #3949ab;
+    color: #fff;
+}
+
+.btn-secondary {
+    background: #e0e0e0;
+    color: #333;
+}
+
+.btn-danger {
+    background: #c62828;
+    color: #fff;
+}
+
+.btn-primary:hover { background: #303f9f; }
+.btn-secondary:hover { background: #d5d5d5; }
+
+.table-responsive {
+    overflow-x: auto;
+    background: #fff;
+    border-radius: 6px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.85rem;
+}
+
+thead {
+    background: #e8eaf6;
+}
+
+th, td {
+    padding: 0.45rem;
+    border-bottom: 1px solid #eee;
+}
+
+tr:nth-child(even) {
+    background: #fafafa;
+}
+
+.footer {
+    text-align: center;
+    padding: 0.75rem;
+    font-size: 0.8rem;
+    color: #666;
+}
+
+/* Formularios */
+.form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 0.75rem 1rem;
+    background: #fff;
+    padding: 1rem;
+    border-radius: 6px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+}
+
+.form-group {
+    display: flex;
+    flex-direction: column;
+}
+
+.form-full {
+    grid-column: 1 / -1;
+}
+
+label {
+    font-size: 0.8rem;
+    margin-bottom: 0.25rem;
+}
+
+input[type="text"],
+input[type="email"],
+input[type="password"],
+select {
+    padding: 0.4rem 0.5rem;
+    border-radius: 4px;
+    border: 1px solid #ccc;
+    font-size: 0.9rem;
+}
+
+.login-body {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(135deg, #283593, #5c6bc0);
+}
+
+.login-card {
+    background: #fff;
+    padding: 1.5rem;
+    border-radius: 8px;
+    width: 100%;
+    max-width: 380px;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.25);
+}
+
+.login-card h1 {
+    font-size: 1.1rem;
+    margin: 0 0 0.25rem;
+    color: #283593;
+}
+
+.login-card h2 {
+    font-size: 0.95rem;
+    margin: 0;
+    color: #555;
+    font-weight: normal;
+}
+
+.login-card form {
+    margin-top: 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+
+.alert {
+    padding: 0.5rem 0.75rem;
+    border-radius: 4px;
+    margin-bottom: 0.75rem;
+    font-size: 0.85rem;
+}
+
+.alert-error {
+    background: #ffebee;
+    color: #c62828;
+}
