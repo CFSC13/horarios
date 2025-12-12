@@ -96,8 +96,8 @@ function score_global($turnos_prof) {
             if ($n == 5) $score += 2;
             if ($n == 6) $score -= 2; // permitido, pero no ideal
 
-            // Viernes penaliza
-            if ((int)$dia === 5) $score -= 3;
+            // Viernes: leve incentivo para no dejarlo vacío
+            if ((int)$dia === 5) $score += 2;
 
             // Huecos penalizan
             if ($n >= 2) {
@@ -371,7 +371,7 @@ function asignar_materia_greedy($turnos_prof, $global, $dispo, $pid, $mid, $mods
                         elseif ($tam == 2) $score += 7;
                         elseif ($tam == 4) $score += 2; // último recurso
 
-                        if ((int)$dia_id === 5) $score -= 3;
+                        if ((int)$dia_id === 5) $score += 1; // pequeño bonus para repartir mejor
                         // penalizar si el profesor quedaría con 6
                         $nProf = count(array_unique($unionProf));
                         if ($nProf == 6) $score -= 2;
