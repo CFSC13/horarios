@@ -80,7 +80,7 @@ function score_global($turnos_prof) {
     // Score alto = mejor.
     $score = 0;
 
-    // Penalizar viernes, penalizar días con 6, premiar 3-4, etc.
+    // Premiamos cargas equilibradas y evitamos huecos sin penalizar días específicos.
     foreach ($turnos_prof as $pid => $diasProf) {
         foreach ($diasProf as $dia => $modsInfo) {
             $mods = array_keys($modsInfo);
@@ -95,9 +95,6 @@ function score_global($turnos_prof) {
             if ($n == 4) $score += 8;
             if ($n == 5) $score += 2;
             if ($n == 6) $score -= 2; // permitido, pero no ideal
-
-            // Viernes penaliza
-            if ((int)$dia === 5) $score -= 3;
 
             // Huecos penalizan
             if ($n >= 2) {
@@ -321,8 +318,12 @@ function asignar_materia_greedy($turnos_prof, $global, $dispo, $pid, $mid, $mods
         $mejorDia = null;
         $mejorBloque = [];
 
-        // Probar candidatos
-        foreach ($dias as $dia_id => $dia_nombre) {
+        // Probar candidatos en orden aleatorio para evitar sesgos por día
+        $dias_ids_barajados = array_keys($dias);
+        shuffle($dias_ids_barajados);
+
+        foreach ($dias_ids_barajados as $dia_id) {
+            $dia_nombre = $dias[$dia_id];
             if (empty($dispo[$pid][$dia_id])) continue;
 
             // libres = dispo - global ocupado por otro prof (global[day][mod] == true)
@@ -365,13 +366,11 @@ function asignar_materia_greedy($turnos_prof, $global, $dispo, $pid, $mid, $mods
                         foreach ($bloque as $bm) if (!in_array($bm, $unionMat, true)) $unionMat[] = $bm;
                         if (!dia_valido_materia($unionMat)) continue;
 
-                        // score local: preferimos 3 > 2 > 4 y evitar viernes
+                        // score local: preferimos 3 > 2 > 4 sin penalizar días
                         $score = 0;
                         if ($tam == 3) $score += 10;
                         elseif ($tam == 2) $score += 7;
                         elseif ($tam == 4) $score += 2; // último recurso
-
-                        if ((int)$dia_id === 5) $score -= 3;
                         // penalizar si el profesor quedaría con 6
                         $nProf = count(array_unique($unionProf));
                         if ($nProf == 6) $score -= 2;
