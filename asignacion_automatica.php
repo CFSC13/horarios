@@ -1,16 +1,22 @@
-\
 <?php
 // =====================================================
-// AUTOASIGNACIÓN PROFESIONAL (REEMPLAZO COMPLETO)
-// Greedy + Simulated Annealing + 20 intentos (elige el mejor)
-// Reglas:
-// - Instituto 18:00-22:00 => módulos 1..6
-// - Un profesor por día/módulo (sin solapamientos globales)
-// - Profesor por día: 0 o 2..6 módulos (nunca 1), y consecutivos
-// - Materia por día: hasta 4 módulos (4 = última opción), y consecutivos
+// AUTOASIGNACIÓN MEJORADA (COMPATIBLE)
+// Greedy múltiple + LNS (Large Neighborhood Search) destroy&repair
+//
+// Objetivo: minimizar módulos faltantes (primario) y mejorar calidad (secundario).
+//
+// Reglas duras:
+// - 5 días, 6 módulos (18-22)
+// - En cada (día,módulo) SOLO 1 profesor/materia
+// - Profesor por día: 0 o 2..6 módulos, consecutivos (nunca 1)
+// - Materia por día: 1..4 módulos, consecutivos (4 = último recurso)
+//
+// Mejoras:
+// - Evitar fuerte materias con 4 módulos en un día
+// - Evitar fuerte materias con 1 módulo en un día
+// - REDUCIR horas “sándwich” globales (huecos en la grilla por día)
 // =====================================================
 
-// En producción puedes comentar estas líneas
 ini_set('display_errors', 1);
 error_reporting(E_ALL);
 
@@ -20,10 +26,10 @@ require_once __DIR__ . '/auth.php';
 requerir_login();
 
 // -------------------- Config --------------------
-$INTENTOS = 20;        // cantidad de horarios a generar y comparar
-$ANNEAL_ITERS = 900;   // iteraciones de annealing por intento (subir si querés más calidad)
-$T0 = 9.0;             // temperatura inicial
-$ALPHA = 0.995;        // enfriamiento
+$INTENTOS     = 100;
+$LNS_ITERS    = 1200;   // bajá a 600-900 si se vuelve lento en hosting
+$DESTROY_MIN  = 1;
+$DESTROY_MAX  = 3;
 
 $dias = [
     1 => 'Lunes',
@@ -44,15 +50,17 @@ $modulos = [
 
 // -------------------- Helpers --------------------
 
+function exp_rand() { return mt_rand() / mt_getrandmax(); }
+
 function dia_valido_prof($mods) {
     $mods = array_values(array_unique($mods));
     sort($mods);
     $n = count($mods);
     if ($n == 0) return true;
-    if ($n == 1) return false;       // prohibido 1
-    if ($n > 6) return false;        // max 6
+    if ($n == 1) return false;
+    if ($n > 6) return false;
     $min = $mods[0]; $max = $mods[$n-1];
-    return (($max - $min + 1) == $n); // consecutivos sin huecos
+    return (($max - $min + 1) == $n);
 }
 
 function dia_valido_materia($mods) {
@@ -60,93 +68,42 @@ function dia_valido_materia($mods) {
     sort($mods);
     $n = count($mods);
     if ($n == 0) return true;
-    if ($n > 4) return false;        // materia max 4 en un día
+    if ($n > 4) return false;
     $min = $mods[0]; $max = $mods[$n-1];
     return (($max - $min + 1) == $n);
 }
 
-function exp_rand() {
-    return mt_rand() / mt_getrandmax();
-}
-
-function aceptar_movimiento($delta, $T) {
-    if ($delta >= 0) return true;
-    if ($T <= 0.00001) return false;
-    $p = exp($delta / $T); // delta negativo
-    return exp_rand() < $p;
-}
-
-function score_global($turnos_prof) {
-    // Score alto = mejor.
-    $score = 0;
-
-    // Penalizar viernes, penalizar días con 6, premiar 3-4, etc.
-    foreach ($turnos_prof as $pid => $diasProf) {
-        foreach ($diasProf as $dia => $modsInfo) {
-            $mods = array_keys($modsInfo);
-            sort($mods);
-            $n = count($mods);
-
-            // Cargas diarias (profesor)
-            if ($n == 0) continue;
-            if ($n == 1) $score -= 200; // inválido (igual debería no pasar)
-            if ($n == 2) $score += 6;
-            if ($n == 3) $score += 10;
-            if ($n == 4) $score += 8;
-            if ($n == 5) $score += 2;
-            if ($n == 6) $score -= 2; // permitido, pero no ideal
-
-            // Viernes penaliza
-            if ((int)$dia === 5) $score -= 3;
-
-            // Huecos penalizan
-            if ($n >= 2) {
-                $min = $mods[0]; $max = $mods[$n-1];
-                if ($max - $min + 1 != $n) $score -= 50;
-            }
+function secuencias_consecutivas($modsOrdenados) {
+    $modsOrdenados = array_values(array_unique($modsOrdenados));
+    sort($modsOrdenados);
+    $seqs = [];
+    if (empty($modsOrdenados)) return $seqs;
+    $act = [$modsOrdenados[0]];
+    for ($i=1; $i<count($modsOrdenados); $i++) {
+        if ($modsOrdenados[$i] === $modsOrdenados[$i-1] + 1) {
+            $act[] = $modsOrdenados[$i];
+        } else {
+            if (count($act) >= 1) $seqs[] = $act;
+            $act = [$modsOrdenados[$i]];
         }
     }
+    if (count($act) >= 1) $seqs[] = $act;
+    return $seqs;
+}
 
-    // Materias: premiar bloques 3/2, penalizar uso de 4 (última opción)
-    // Construir por materia/día
-    $porMateria = []; // [mid][dia] = [modulos]
+function construir_global($turnos_prof) {
+    $global = []; // [dia][mod] = pid
     foreach ($turnos_prof as $pid => $diasProf) {
         foreach ($diasProf as $dia => $modsInfo) {
             foreach ($modsInfo as $mod => $info) {
-                $mid = (int)$info['materia_id'];
-                $porMateria[$mid][$dia][] = (int)$mod;
-            }
-        }
-    }
-    foreach ($porMateria as $mid => $diasMat) {
-        foreach ($diasMat as $dia => $mods) {
-            $mods = array_values(array_unique($mods));
-            sort($mods);
-            $n = count($mods);
-
-            if ($n == 4) $score -= 6;       // última opción
-            elseif ($n == 3) $score += 5;
-            elseif ($n == 2) $score += 3;
-            elseif ($n == 1) $score -= 80;  // no debería pasar en la práctica si la regla del prof se cumple, pero por seguridad
-        }
-    }
-
-    return $score;
-}
-
-function construir_global_ocupado($turnos_prof) {
-    $glob = []; // [dia][mod] = pid
-    foreach ($turnos_prof as $pid => $diasProf) {
-        foreach ($diasProf as $dia => $modsInfo) {
-            foreach ($modsInfo as $mod => $_info) {
-                if (!empty($glob[$dia][$mod]) && $glob[$dia][$mod] !== $pid) {
+                if (isset($global[$dia][$mod]) && $global[$dia][$mod] !== $pid) {
                     return [false, null];
                 }
-                $glob[$dia][$mod] = $pid;
+                $global[$dia][$mod] = $pid;
             }
         }
     }
-    return [true, $glob];
+    return [true, $global];
 }
 
 function obtener_mods_prof_dia($turnos_prof, $pid, $dia) {
@@ -169,336 +126,472 @@ function obtener_mods_mat_dia($turnos_prof, $mid, $dia) {
     return $mods;
 }
 
-function secuencias_consecutivas($modsOrdenados) {
-    $modsOrdenados = array_values(array_unique($modsOrdenados));
-    sort($modsOrdenados);
-    $seqs = [];
-    if (empty($modsOrdenados)) return $seqs;
-    $act = [$modsOrdenados[0]];
-    for ($i=1; $i<count($modsOrdenados); $i++) {
-        if ($modsOrdenados[$i] === $modsOrdenados[$i-1] + 1) {
-            $act[] = $modsOrdenados[$i];
-        } else {
-            if (count($act) >= 2) $seqs[] = $act;
-            $act = [$modsOrdenados[$i]];
-        }
-    }
-    if (count($act) >= 2) $seqs[] = $act;
-    return $seqs;
-}
-
-// Genera un vecino moviendo 1 slot de una materia del mismo profesor a otro slot disponible.
-// Mantiene reglas duras (prof y materia por día, consecutivo, no choques).
-function generar_vecino($turnos_prof, $dispo, $dias_ids) {
-    [$ok, $global] = construir_global_ocupado($turnos_prof);
-    if (!$ok) return [false, null];
-
-    $profes = array_keys($turnos_prof);
-    if (empty($profes)) return [false, null];
-
-    // elegir profesor al azar con algo asignado
-    $pid = $profes[array_rand($profes)];
-    if (empty($turnos_prof[$pid])) return [false, null];
-
-    $diasProf = array_keys($turnos_prof[$pid]);
-    $dia_from = $diasProf[array_rand($diasProf)];
-    $mods_from = array_keys($turnos_prof[$pid][$dia_from]);
-    if (empty($mods_from)) return [false, null];
-    $mod_from = $mods_from[array_rand($mods_from)];
-
-    $mid = (int)$turnos_prof[$pid][$dia_from][$mod_from]['materia_id'];
-
-    if (empty($dispo[$pid])) return [false, null];
-
-    for ($k=0; $k<40; $k++) {
-        $dia_to = $dias_ids[array_rand($dias_ids)];
-        if (empty($dispo[$pid][$dia_to])) continue;
-        $mods_disp = $dispo[$pid][$dia_to];
-        $mod_to = $mods_disp[array_rand($mods_disp)];
-
-        // ocupado por otro profesor?
-        if (!empty($global[$dia_to][$mod_to]) && $global[$dia_to][$mod_to] !== $pid) continue;
-        // ya está ese módulo para este profesor
-        if (!empty($turnos_prof[$pid][$dia_to][$mod_to])) continue;
-
-        // construir copia
-        $nuevo = $turnos_prof;
-
-        unset($nuevo[$pid][$dia_from][$mod_from]);
-        if (empty($nuevo[$pid][$dia_from])) unset($nuevo[$pid][$dia_from]);
-
-        $nuevo[$pid][$dia_to][$mod_to] = ['materia_id' => $mid];
-
-        // Validar día origen/destino para profesor
-        $modsOrig = obtener_mods_prof_dia($nuevo, $pid, $dia_from);
-        $modsDest = obtener_mods_prof_dia($nuevo, $pid, $dia_to);
-        if (!dia_valido_prof($modsOrig) || !dia_valido_prof($modsDest)) continue;
-
-        // Validar materia por día (origen y destino)
-        $modsMatOrig = obtener_mods_mat_dia($nuevo, $mid, $dia_from);
-        $modsMatDest = obtener_mods_mat_dia($nuevo, $mid, $dia_to);
-        if (!dia_valido_materia($modsMatOrig) || !dia_valido_materia($modsMatDest)) continue;
-
-        // Validar choques globales finales
-        [$ok2, $_g] = construir_global_ocupado($nuevo);
-        if (!$ok2) continue;
-
-        return [true, $nuevo];
-    }
-
-    return [false, null];
-}
-
-function simulated_annealing($turnos_prof, $dispo, $dias_ids, $iter, $T0, $alpha) {
-    $actual = $turnos_prof;
-    $scoreActual = score_global($actual);
-
-    $mejor = $actual;
-    $mejorScore = $scoreActual;
-
-    $T = $T0;
-
-    for ($i=0; $i<$iter; $i++) {
-        [$ok, $vecino] = generar_vecino($actual, $dispo, $dias_ids);
-        if (!$ok) {
-            $T *= $alpha;
-            if ($T < 0.01) $T = 0.01;
-            continue;
-        }
-
-        $scoreVecino = score_global($vecino);
-        $delta = $scoreVecino - $scoreActual;
-
-        if (aceptar_movimiento($delta, $T)) {
-            $actual = $vecino;
-            $scoreActual = $scoreVecino;
-
-            if ($scoreActual > $mejorScore) {
-                $mejor = $actual;
-                $mejorScore = $scoreActual;
-            }
-        }
-
-        $T *= $alpha;
-        if ($T < 0.01) $T = 0.01;
-    }
-
-    return ['turnos' => $mejor, 'score' => $mejorScore];
-}
-
-// Intenta asignar una materia con greedy por bloques, respetando reglas.
-// Retorna [$turnos_prof_actualizado, $global_actualizado, $asignados]
-function asignar_materia_greedy($turnos_prof, $global, $dispo, $pid, $mid, $modsNecesarios, $dias, $permitirBloque4) {
-    $asignados = 0;
-
-    // Guardar cuántos módulos tiene la materia por día (rápido)
-    $matDia = []; // [dia] => [modulos]
-    foreach ($turnos_prof as $p2 => $diasP2) {
-        foreach ($diasP2 as $d2 => $modsInfo) {
-            foreach ($modsInfo as $m2 => $info2) {
-                if ((int)$info2['materia_id'] === (int)$mid) {
-                    $matDia[(int)$d2][] = (int)$m2;
-                }
+function contar_asignados_por_materia($turnos_prof) {
+    $c = [];
+    foreach ($turnos_prof as $pid => $diasProf) {
+        foreach ($diasProf as $dia => $modsInfo) {
+            foreach ($modsInfo as $mod => $info) {
+                $mid = (int)$info['materia_id'];
+                $c[$mid] = ($c[$mid] ?? 0) + 1;
             }
         }
     }
-    foreach ($matDia as $d2 => $arr) {
-        $arr = array_values(array_unique($arr));
-        sort($arr);
-        $matDia[$d2] = $arr;
+    return $c;
+}
+
+function contar_segmentos($mods) {
+    $mods = array_values(array_unique($mods));
+    sort($mods);
+    if (empty($mods)) return 0;
+    $seg = 1;
+    for ($i=1; $i<count($mods); $i++) {
+        if ($mods[$i] !== $mods[$i-1] + 1) $seg++;
+    }
+    return $seg;
+}
+
+function contar_huecos($mods) {
+    $mods = array_values(array_unique($mods));
+    sort($mods);
+    if (empty($mods)) return 0;
+    $min = $mods[0]; $max = $mods[count($mods)-1];
+    return ($max - $min + 1) - count($mods);
+}
+
+// -------------------- Score --------------------
+
+// Score "suave" (no incluye faltantes)
+function score_soft($turnos_prof) {
+    $score = 0;
+
+    // Profesores: 0 o 2..6 consecutivos (ya se valida al construir)
+    foreach ($turnos_prof as $pid => $diasProf) {
+        foreach ($diasProf as $dia => $modsInfo) {
+            $mods = array_keys($modsInfo);
+            sort($mods);
+            $n = count($mods);
+            if ($n == 0) continue;
+
+            if ($n == 1) $score -= 500;
+            elseif ($n == 2) $score += 6;
+            elseif ($n == 3) $score += 10;
+            elseif ($n == 4) $score += 8;
+            elseif ($n == 5) $score += 2;
+            elseif ($n == 6) $score -= 2;
+
+            if ($n >= 2) {
+                $min = $mods[0]; $max = $mods[$n-1];
+                if ($max - $min + 1 != $n) $score -= 200; // sandwich prof (no debería)
+            }
+        }
     }
 
-    // tamaños de bloque (4 solo si permitirBloque4==true)
-    $tamanios = $permitirBloque4 ? [3,2,4] : [3,2];
-
-    $intentosMax = 600;
-    $intentos = 0;
-
-    while ($asignados < $modsNecesarios && $intentos < $intentosMax) {
-        $intentos++;
-
-        $mejorScore = -999999;
-        $mejorDia = null;
-        $mejorBloque = [];
-
-        // Probar candidatos
-        foreach ($dias as $dia_id => $dia_nombre) {
-            if (empty($dispo[$pid][$dia_id])) continue;
-
-            // libres = dispo - global ocupado por otro prof (global[day][mod] == true)
-            $libres = [];
-            foreach ($dispo[$pid][$dia_id] as $mod) {
-                if (empty($global[$dia_id][$mod])) $libres[] = (int)$mod;
+    // Materias: MUY duro contra 4 y contra 1
+    $porMateria = []; // [mid][dia]=mods
+    foreach ($turnos_prof as $pid => $diasProf) {
+        foreach ($diasProf as $dia => $modsInfo) {
+            foreach ($modsInfo as $mod => $info) {
+                $mid = (int)$info['materia_id'];
+                $porMateria[$mid][$dia][] = (int)$mod;
             }
-            sort($libres);
+        }
+    }
 
-            // nada para formar bloque de 2?
-            if (count($libres) < 2) continue;
+    foreach ($porMateria as $mid => $diasMat) {
+        foreach ($diasMat as $dia => $mods) {
+            $mods = array_values(array_unique($mods));
+            sort($mods);
+            $n = count($mods);
 
-            // secuencias
-            $seqs = secuencias_consecutivas($libres);
-            if (empty($seqs)) continue;
+            if ($n == 3) $score += 14;
+            elseif ($n == 2) $score += 10;
+            elseif ($n == 4) $score -= 160; // MUY fuerte
+            elseif ($n == 1) $score -= 260; // MUY fuerte
+        }
+    }
 
-            // módulos actuales del profesor ese día
-            $modsProfDia = obtener_mods_prof_dia($turnos_prof, $pid, $dia_id);
+    // ===== Penalización GLOBAL por “horas sándwich” en la grilla =====
+    // Para cada día, miramos módulos ocupados (sin importar quién) y penalizamos huecos/segmentos.
+    $porDia = []; // [dia] => [mods ocupados]
+    foreach ($turnos_prof as $pid => $diasProf) {
+        foreach ($diasProf as $dia => $modsInfo) {
+            foreach ($modsInfo as $mod => $_info) {
+                $porDia[(int)$dia][] = (int)$mod;
+            }
+        }
+    }
+    foreach ($porDia as $dia => $modsOcc) {
+        $modsOcc = array_values(array_unique($modsOcc));
+        sort($modsOcc);
+        if (empty($modsOcc)) continue;
 
-            // módulos actuales de la materia ese día
-            $modsMatDia = $matDia[$dia_id] ?? [];
+        $huecos = contar_huecos($modsOcc);              // huecos dentro del rango min..max
+        $seg = contar_segmentos($modsOcc);              // cuántos “bloques” separados hay
+        $score -= $huecos * 70;                         // castigo fuerte a huecos
+        $score -= max(0, $seg - 1) * 120;               // castigo fuerte a múltiples bloques
+    }
 
-            foreach ($seqs as $seq) {
-                $len = count($seq);
+    return $score;
+}
 
-                foreach ($tamanios as $tam) {
-                    if ($tam > $len) continue;
-                    if ($tam > ($modsNecesarios - $asignados)) continue;
+function evaluar($turnos_prof, $needMap) {
+    $asig = contar_asignados_por_materia($turnos_prof);
+    $missing = 0;
+    foreach ($needMap as $mid => $need) {
+        $have = (int)($asig[$mid] ?? 0);
+        if ($have < $need) $missing += ($need - $have);
+    }
+    return [
+        'missing' => $missing,
+        'soft' => score_soft($turnos_prof)
+    ];
+}
 
-                    for ($start=0; $start <= $len - $tam; $start++) {
-                        $bloque = array_slice($seq, $start, $tam);
+// Comparación: menor missing mejor; si empata, mayor soft mejor
+function es_mejor($A, $B) {
+    if ($B === null) return true;
+    if ($A['missing'] < $B['missing']) return true;
+    if ($A['missing'] > $B['missing']) return false;
+    return $A['soft'] > $B['soft'];
+}
 
-                        // validar profesor día: unión y consecutivo, 2..6
-                        $unionProf = $modsProfDia;
-                        foreach ($bloque as $bm) if (!in_array($bm, $unionProf, true)) $unionProf[] = $bm;
-                        if (!dia_valido_prof($unionProf)) continue;
+function asignar_bloque(&$turnos_prof, &$global, $pid, $mid, $dia, $bloque) {
+    foreach ($bloque as $m) {
+        $turnos_prof[$pid][$dia][$m] = ['materia_id' => $mid];
+        $global[$dia][$m] = $pid;
+    }
+}
 
-                        // validar materia día: unión y consecutivo, <=4
-                        $unionMat = $modsMatDia;
-                        foreach ($bloque as $bm) if (!in_array($bm, $unionMat, true)) $unionMat[] = $bm;
-                        if (!dia_valido_materia($unionMat)) continue;
+// -------------------- Selección de bloque (anti-4, anti-sandwich global) --------------------
 
-                        // score local: preferimos 3 > 2 > 4 y evitar viernes
-                        $score = 0;
-                        if ($tam == 3) $score += 10;
-                        elseif ($tam == 2) $score += 7;
-                        elseif ($tam == 4) $score += 2; // último recurso
+function mejor_bloque_con_tamanios($turnos_prof, $global, $dispo, $pid, $mid, $faltan, $dias, $tamanios) {
+    $best = null;
+    $bestScore = -1e18;
 
-                        if ((int)$dia_id === 5) $score -= 3;
-                        // penalizar si el profesor quedaría con 6
-                        $nProf = count(array_unique($unionProf));
-                        if ($nProf == 6) $score -= 2;
+    foreach ($dias as $dia_id => $_nombre) {
+        if (empty($dispo[$pid][$dia_id])) continue;
 
-                        // leve aleatoriedad para no ser determinista
-                        $score += (mt_rand(0, 100) / 1000.0);
+        // módulos libres donde el prof está disponible
+        $libres = [];
+        foreach ($dispo[$pid][$dia_id] as $m) {
+            $m = (int)$m;
+            if (!isset($global[$dia_id][$m])) $libres[] = $m;
+        }
+        if (empty($libres)) continue;
+        sort($libres);
 
-                        if ($score > $mejorScore) {
-                            $mejorScore = $score;
-                            $mejorDia = $dia_id;
-                            $mejorBloque = $bloque;
-                        }
+        $seqs = secuencias_consecutivas($libres);
+        if (empty($seqs)) continue;
+
+        $modsProfDia = obtener_mods_prof_dia($turnos_prof, $pid, $dia_id);
+        $modsMatDia  = obtener_mods_mat_dia($turnos_prof, $mid, $dia_id);
+
+        // ocupación global del día (para penalizar sandwich)
+        $occDia = [];
+        if (!empty($global[$dia_id])) {
+            $occDia = array_map('intval', array_keys($global[$dia_id]));
+            sort($occDia);
+        }
+        $holesBefore = contar_huecos($occDia);
+        $segBefore   = contar_segmentos($occDia);
+        $minBefore   = empty($occDia) ? null : $occDia[0];
+        $maxBefore   = empty($occDia) ? null : $occDia[count($occDia)-1];
+
+        foreach ($seqs as $seq) {
+            $len = count($seq);
+
+            foreach ($tamanios as $tam) {
+                if ($tam > $len) continue;
+                if ($tam > $faltan) continue;
+
+                for ($start=0; $start <= $len-$tam; $start++) {
+                    $bloque = array_slice($seq, $start, $tam);
+
+                    // validar prof
+                    $unionProf = $modsProfDia;
+                    foreach ($bloque as $bm) if (!in_array($bm, $unionProf, true)) $unionProf[] = $bm;
+                    if (!dia_valido_prof($unionProf)) continue;
+
+                    // validar materia
+                    $unionMat = $modsMatDia;
+                    foreach ($bloque as $bm) if (!in_array($bm, $unionMat, true)) $unionMat[] = $bm;
+                    if (!dia_valido_materia($unionMat)) continue;
+
+                    $nMat = count(array_unique($unionMat));
+
+                    // base por tamaño (muy anti-4 y anti-1)
+                    $s = 0;
+                    if ($tam == 3) $s += 220;
+                    elseif ($tam == 2) $s += 170;
+                    elseif ($tam == 4) $s -= 240;
+                    elseif ($tam == 1) $s -= 190;
+
+                    // evitar dejar resto 1 (ej: 3+1 cuando faltan=4)
+                    $resto = $faltan - $tam;
+                    if ($resto == 1) $s -= 340;
+
+                    // castigo/bonus según cómo queda la materia ese día
+                    if ($nMat == 3) $s += 35;
+                    elseif ($nMat == 2) $s += 25;
+                    elseif ($nMat == 4) $s -= 240;
+                    elseif ($nMat == 1) $s -= 360;
+
+                    // ===== anti-sandwich global del día =====
+                    // simulamos ocupación del día agregando este bloque y miramos huecos/segmentos
+                    $occAfter = $occDia;
+                    foreach ($bloque as $bm) $occAfter[] = (int)$bm;
+                    $occAfter = array_values(array_unique($occAfter));
+                    sort($occAfter);
+
+                    $holesAfter = contar_huecos($occAfter);
+                    $segAfter   = contar_segmentos($occAfter);
+
+                    $dH = $holesAfter - $holesBefore;
+                    $dS = $segAfter - $segBefore;
+
+                    if ($dH < 0) $s += (-$dH) * 120;     // rellena huecos: fuerte bonus
+                    if ($dH > 0) $s -= ($dH) * 180;      // crea huecos: fuerte castigo
+
+                    if ($dS < 0) $s += (-$dS) * 140;     // reduce segmentos: bonus
+                    if ($dS > 0) $s -= ($dS) * 220;      // crea segmentos: castigo fuerte
+
+                    // adicional: preferir bloques pegados al rango ya ocupado (compactar el día)
+                    if (!empty($occDia)) {
+                        $bMin = min($bloque); $bMax = max($bloque);
+                        if ($bMin == $minBefore - 1 || $bMax == $maxBefore + 1) $s += 40; // adyacente
+                        if ($bMax < $minBefore - 1 || $bMin > $maxBefore + 1) $s -= 120;  // lejos => suele crear sandwich
+                    }
+
+                    // preferir no abrir día nuevo para prof (compacta agenda prof también)
+                    if (!empty($modsProfDia)) $s += 6;
+
+                    // aleatoriedad mínima
+                    $s += (mt_rand(0, 100) / 2500.0);
+
+                    if ($s > $bestScore) {
+                        $bestScore = $s;
+                        $best = ['dia' => $dia_id, 'bloque' => $bloque];
                     }
                 }
             }
         }
-
-        if ($mejorDia === null || empty($mejorBloque)) {
-            break;
-        }
-
-        // aplicar bloque
-        foreach ($mejorBloque as $bm) {
-            $turnos_prof[$pid][$mejorDia][$bm] = ['materia_id' => $mid];
-            $global[$mejorDia][$bm] = true;
-
-            // actualizar tracking materia/día
-            if (!isset($matDia[$mejorDia])) $matDia[$mejorDia] = [];
-            if (!in_array($bm, $matDia[$mejorDia], true)) {
-                $matDia[$mejorDia][] = $bm;
-                sort($matDia[$mejorDia]);
-            }
-
-            $asignados++;
-            if ($asignados >= $modsNecesarios) break;
-        }
     }
 
-    return [$turnos_prof, $global, $asignados];
+    return $best;
 }
 
-function generar_horario_intento($pdo, $dias, $INTENTOS_bloque4 = false) {
-    // Disponibilidad completa
-    $stmt = $pdo->query("
-        SELECT profesor_id, dia_semana, modulo
-        FROM disponibilidades
-        ORDER BY profesor_id, dia_semana, modulo
-    ");
-    $dispo = []; // [pid][dia] = [mod...]
-    $dispo_count = [];
-    foreach ($stmt as $row) {
-        $pid = (int)$row['profesor_id'];
-        $d   = (int)$row['dia_semana'];
-        $m   = (int)$row['modulo'];
-        $dispo[$pid][$d][] = $m;
-        $dispo_count[$pid] = ($dispo_count[$pid] ?? 0) + 1;
+function encontrar_mejor_bloque($turnos_prof, $global, $dispo, $pid, $mid, $faltan, $dias, $permitir4, $permitir1) {
+    if (empty($dispo[$pid])) return null;
+
+    // Primero buscar SOLO 3/2 (y opcional 1 si está permitido),
+    // si no hay nada viable, recién permitir 4.
+    $t12 = [];
+    if ($faltan >= 3) $t12[] = 3;
+    if ($faltan >= 2) $t12[] = 2;
+    if ($permitir1 && $faltan >= 1) $t12[] = 1;
+
+    if (!empty($t12)) {
+        $best = mejor_bloque_con_tamanios($turnos_prof, $global, $dispo, $pid, $mid, $faltan, $dias, $t12);
+        if ($best !== null) return $best;
     }
 
-    // Materias
-    $materias = $pdo->query("
-        SELECT m.id, m.nombre, m.profesor_id, m.modulos_semanales, p.nombre AS profesor_nombre
-        FROM materias m
-        JOIN profesores p ON m.profesor_id = p.id
-        ORDER BY m.nombre
-    ")->fetchAll(PDO::FETCH_ASSOC);
-
-    // Dificultad y orden
-    foreach ($materias as &$m) {
-        $pid = (int)$m['profesor_id'];
-        $modSem = (int)$m['modulos_semanales'];
-        $disp = $dispo_count[$pid] ?? 0;
-        $m['dificultad'] = $modSem * 4 - $disp; // heurística simple
+    if ($permitir4 && $faltan >= 4) {
+        return mejor_bloque_con_tamanios($turnos_prof, $global, $dispo, $pid, $mid, $faltan, $dias, [4]);
     }
-    unset($m);
 
-    // Aleatorizar levemente: shuffle, luego ordenar por dificultad desc
-    shuffle($materias);
-    usort($materias, function($a, $b) {
-        return $b['dificultad'] <=> $a['dificultad'];
-    });
+    return null;
+}
 
-    $turnos_prof = []; // [pid][dia][mod] = ['materia_id'=>]
-    $global = [];      // [dia][mod] = true
+function asignar_materia(&$turnos_prof, &$global, $dispo, $pid, $mid, $faltan, $dias, $permitir4, $permitir1) {
+    $asig = 0;
+    $guard = 0;
+    $maxGuard = 2500;
 
+    while ($asig < $faltan && $guard < $maxGuard) {
+        $guard++;
+
+        $best = encontrar_mejor_bloque($turnos_prof, $global, $dispo, $pid, $mid, $faltan - $asig, $dias, $permitir4, $permitir1);
+        if ($best === null) break;
+
+        asignar_bloque($turnos_prof, $global, $pid, $mid, $best['dia'], $best['bloque']);
+        $asig += count($best['bloque']);
+    }
+
+    return $asig;
+}
+
+// -------------------- Construcción Greedy --------------------
+
+function construir_greedy($materiasOrden, $dispo, $dias, $needMap) {
+    $turnos_prof = [];
+    $global = [];
     $logs = [];
 
-    // Primera pasada: preferir bloques 3/2 (sin 4)
+    foreach ($materiasOrden as $mat) {
+        $mid = (int)$mat['id'];
+        $pid = (int)$mat['profesor_id'];
+        $need = (int)$needMap[$mid];
+
+        if ($need <= 0) continue;
+        if (empty($dispo[$pid])) {
+            $logs[] = "Materia {$mat['nombre']} ({$mat['profesor_nombre']}): sin disponibilidad.";
+            continue;
+        }
+
+        $asigTotal = 0;
+
+        // 1) SOLO 3/2
+        $asigTotal += asignar_materia($turnos_prof, $global, $dispo, $pid, $mid, $need - $asigTotal, $dias, false, false);
+
+        // 2) 4 solo si no quedó otra
+        if ($asigTotal < $need) {
+            $asigTotal += asignar_materia($turnos_prof, $global, $dispo, $pid, $mid, $need - $asigTotal, $dias, true, false);
+        }
+
+        // 3) 1 ultra último recurso (solo si extiende bloque del prof)
+        if ($asigTotal < $need) {
+            $asigTotal += asignar_materia($turnos_prof, $global, $dispo, $pid, $mid, $need - $asigTotal, $dias, true, true);
+        }
+
+        if ($asigTotal < $need) {
+            $logs[] = "Materia {$mat['nombre']} ({$mat['profesor_nombre']}): {$asigTotal}/{$need}";
+        }
+    }
+
+    return [$turnos_prof, $logs];
+}
+
+// -------------------- Destroy & Repair (LNS) --------------------
+
+function destruir($turnos_prof, $kMin, $kMax) {
+    // Quita bloques completos (profesor/día)
+    $bloques = []; // [pid,dia]
+    foreach ($turnos_prof as $pid => $diasProf) {
+        foreach ($diasProf as $dia => $modsInfo) {
+            $mods = array_keys($modsInfo);
+            if (count($mods) >= 2) {
+                $bloques[] = [(int)$pid, (int)$dia];
+            }
+        }
+    }
+    if (empty($bloques)) return $turnos_prof;
+
+    shuffle($bloques);
+    $k = mt_rand($kMin, $kMax);
+    $k = min($k, count($bloques));
+
+    for ($i=0; $i<$k; $i++) {
+        [$pid, $dia] = $bloques[$i];
+        foreach ($turnos_prof[$pid][$dia] as $mod => $_info) {
+            unset($turnos_prof[$pid][$dia][$mod]);
+        }
+        unset($turnos_prof[$pid][$dia]);
+        if (empty($turnos_prof[$pid])) unset($turnos_prof[$pid]);
+    }
+
+    return $turnos_prof;
+}
+
+function reparar($turnos_prof, $dispo, $dias, $materias, $needMap) {
+    [$ok, $global] = construir_global($turnos_prof);
+    if (!$ok) {
+        $turnos_prof = [];
+        $global = [];
+    }
+
+    $asig = contar_asignados_por_materia($turnos_prof);
+
+    $pend = [];
     foreach ($materias as $mat) {
         $mid = (int)$mat['id'];
         $pid = (int)$mat['profesor_id'];
-        $need = (int)$mat['modulos_semanales'];
-        if ($need <= 0) {
-            $logs[] = "Materia {$mat['nombre']} ({$mat['profesor_nombre']}): 0 módulos, se omite.";
-            continue;
+        $need = (int)$needMap[$mid];
+        $have = (int)($asig[$mid] ?? 0);
+        $faltan = $need - $have;
+        if ($faltan > 0 && !empty($dispo[$pid])) {
+            $pend[] = ['mid'=>$mid,'pid'=>$pid,'faltan'=>$faltan];
         }
-        if (empty($dispo[$pid])) {
-            $logs[] = "Materia {$mat['nombre']} ({$mat['profesor_nombre']}): sin disponibilidad, no se asignó.";
-            continue;
+    }
+
+    if (empty($pend)) return $turnos_prof;
+
+    shuffle($pend);
+    usort($pend, function($a, $b) { return $b['faltan'] <=> $a['faltan']; });
+
+    foreach ($pend as $p) {
+        $mid = $p['mid'];
+        $pid = $p['pid'];
+
+        $need = (int)$needMap[$mid];
+        $have = (int)($asig[$mid] ?? 0);
+        $faltan = $need - $have;
+        if ($faltan <= 0) continue;
+
+        // 1) SOLO 3/2 (prioriza compactar el día por el scoring)
+        $g1 = asignar_materia($turnos_prof, $global, $dispo, $pid, $mid, $faltan, $dias, false, false);
+        $have += $g1; $faltan -= $g1;
+
+        // 2) 4 solo si no queda alternativa
+        if ($faltan > 0) {
+            $g2 = asignar_materia($turnos_prof, $global, $dispo, $pid, $mid, $faltan, $dias, true, false);
+            $have += $g2; $faltan -= $g2;
         }
 
-        [$turnos_prof, $global, $asig] = asignar_materia_greedy($turnos_prof, $global, $dispo, $pid, $mid, $need, $dias, false);
-
-        if ($asig < $need && $INTENTOS_bloque4) {
-            // segunda pasada solo para esta materia: permitir bloque 4 como última opción
-            [$turnos_prof, $global, $asig2] = asignar_materia_greedy($turnos_prof, $global, $dispo, $pid, $mid, $need - $asig, $dias, true);
-            $asig += $asig2;
+        // 3) 1 ultra último
+        if ($faltan > 0) {
+            $g3 = asignar_materia($turnos_prof, $global, $dispo, $pid, $mid, $faltan, $dias, true, true);
+            $have += $g3; $faltan -= $g3;
         }
 
-        if ($asig < $need) {
-            $logs[] = "Materia {$mat['nombre']} ({$mat['profesor_nombre']}): quedó con {$asig} de {$need} módulos.";
+        $asig[$mid] = $have;
+    }
+
+    return $turnos_prof;
+}
+
+function lns_mejorar($base, $dispo, $dias, $materias, $needMap, $iters, $kMin, $kMax) {
+    $current = $base;
+    $best = $base;
+
+    $evalC = evaluar($current, $needMap);
+    $evalB = $evalC;
+
+    $T = 1.0;
+
+    for ($i=0; $i<$iters; $i++) {
+        $cand = destruir($current, $kMin, $kMax);
+        $cand = reparar($cand, $dispo, $dias, $materias, $needMap);
+
+        $evalN = evaluar($cand, $needMap);
+
+        $accept = false;
+
+        if (es_mejor($evalN, $evalC)) {
+            $accept = true;
         } else {
-            $logs[] = "Materia {$mat['nombre']} ({$mat['profesor_nombre']}): OK ({$need} módulos).";
+            $dMissing = $evalN['missing'] - $evalC['missing'];
+            $dSoft = $evalN['soft'] - $evalC['soft'];
+
+            $cost = ($dMissing * 60) - ($dSoft * 0.08);
+            $p = exp(-max(0, $cost) / max(0.0001, $T));
+            if (exp_rand() < $p) $accept = true;
         }
+
+        if ($accept) {
+            $current = $cand;
+            $evalC = $evalN;
+        }
+
+        if (es_mejor($evalN, $evalB)) {
+            $best = $cand;
+            $evalB = $evalN;
+        }
+
+        $T *= 0.999;
+        if ($T < 0.05) $T = 0.05;
     }
 
-    // Validación final rápida de reglas duras por profesor
-    foreach ($turnos_prof as $pid => $diasProf) {
-        foreach ($dias as $dia_id => $_) {
-            $mods = obtener_mods_prof_dia($turnos_prof, $pid, $dia_id);
-            if (!dia_valido_prof($mods)) {
-                // si quedó inválido por alguna razón, penalizamos fuerte (el score lo reflejará)
-                $logs[] = "ADVERTENCIA: Profesor {$pid} día {$dia_id} quedó inválido (esto reduce score).";
-            }
-        }
-    }
-
-    return [$turnos_prof, $dispo, $logs];
+    return [$best, $evalB];
 }
 
 function guardarTurnosBD($pdo, $turnos_prof) {
@@ -529,50 +622,98 @@ function guardarTurnosBD($pdo, $turnos_prof) {
     $pdo->commit();
 }
 
-// -------------------- UI + Controller --------------------
+// -------------------- Controller --------------------
 
 $resultados = [];
 $ejecutado = false;
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['generar'])) {
     $ejecutado = true;
-
-    // Semilla variable para que cambie de verdad
     mt_srand((int)(microtime(true) * 1000000));
 
-    $dias_ids = array_keys($dias);
-
-    $mejorScore = -999999999;
-    $mejorTurnos = null;
-    $mejoresLogs = [];
-
-    for ($i = 1; $i <= $INTENTOS; $i++) {
-        // Generar base greedy (con 4 como último recurso habilitado)
-        [$turnos_intento, $dispo, $logs] = generar_horario_intento($pdo, $dias, true);
-
-        // Annealing
-        $res = simulated_annealing($turnos_intento, $dispo, $dias_ids, $ANNEAL_ITERS, $T0, $ALPHA);
-
-        $score = $res['score'];
-        if ($score > $mejorScore) {
-            $mejorScore = $score;
-            $mejorTurnos = $res['turnos'];
-            $mejoresLogs = $logs;
-        }
+    // Disponibilidad
+    $stmt = $pdo->query("
+        SELECT profesor_id, dia_semana, modulo
+        FROM disponibilidades
+        ORDER BY profesor_id, dia_semana, modulo
+    ");
+    $dispo = [];
+    $dispo_count = [];
+    foreach ($stmt as $row) {
+        $pid = (int)$row['profesor_id'];
+        $d   = (int)$row['dia_semana'];
+        $m   = (int)$row['modulo'];
+        $dispo[$pid][$d][] = $m;
+        $dispo_count[$pid] = ($dispo_count[$pid] ?? 0) + 1;
     }
 
-    // Guardar el mejor
+    // Materias
+    $materias = $pdo->query("
+        SELECT m.id, m.nombre, m.profesor_id, m.modulos_semanales, p.nombre AS profesor_nombre
+        FROM materias m
+        JOIN profesores p ON m.profesor_id = p.id
+        ORDER BY m.nombre
+    ")->fetchAll(PDO::FETCH_ASSOC);
+
+    // Need map
+    $needMap = [];
+    foreach ($materias as $m) {
+        $needMap[(int)$m['id']] = (int)$m['modulos_semanales'];
+    }
+
+    // dificultad (ordenar difíciles primero)
+    foreach ($materias as &$m) {
+        $pid = (int)$m['profesor_id'];
+        $modSem = (int)$m['modulos_semanales'];
+        $disp = $dispo_count[$pid] ?? 0;
+        $m['dificultad'] = $modSem * 4 - $disp;
+    }
+    unset($m);
+
+    $bestTurnos = null;
+    $bestEval = null;
+
+    // Greedy intentos
+    for ($i=1; $i<=$INTENTOS; $i++) {
+        $orden = $materias;
+        shuffle($orden);
+        usort($orden, function($a, $b) {
+            return $b['dificultad'] <=> $a['dificultad'];
+        });
+
+        [$turnosTmp, $_logs] = construir_greedy($orden, $dispo, $dias, $needMap);
+        $ev = evaluar($turnosTmp, $needMap);
+
+        if (es_mejor($ev, $bestEval)) {
+            $bestEval = $ev;
+            $bestTurnos = $turnosTmp;
+        }
+
+        if ($bestEval && $bestEval['missing'] == 0) break;
+    }
+
+    // LNS mejora
+    [$mejor, $evalMejor] = lns_mejorar($bestTurnos, $dispo, $dias, $materias, $needMap, $LNS_ITERS, $DESTROY_MIN, $DESTROY_MAX);
+
+    // Guardar
     try {
-        guardarTurnosBD($pdo, $mejorTurnos);
-        $resultados[] = "OK: se generaron {$INTENTOS} intentos y se guardó el mejor.";
-        $resultados[] = "Score del mejor horario: {$mejorScore}";
+        guardarTurnosBD($pdo, $mejor);
+
+        $resultados[] = "OK: Greedy intentos = {$INTENTOS} + LNS iters = {$LNS_ITERS}";
+        $resultados[] = "Módulos faltantes (total): " . (int)$evalMejor['missing'];
+        $resultados[] = "Score suave: " . (int)$evalMejor['soft'];
+
+        // resumen por materia
+        $asigFinal = contar_asignados_por_materia($mejor);
+        foreach ($materias as $m) {
+            $mid = (int)$m['id'];
+            $need = (int)$needMap[$mid];
+            $have = (int)($asigFinal[$mid] ?? 0);
+            if ($need > 0) $resultados[] = "{$m['nombre']} ({$m['profesor_nombre']}): {$have}/{$need}";
+        }
+
     } catch (Exception $e) {
         $resultados[] = "Error al guardar el horario: " . $e->getMessage();
-    }
-
-    // Mostrar log de materias (resumen)
-    foreach ($mejoresLogs as $l) {
-        $resultados[] = $l;
     }
 }
 
@@ -591,15 +732,15 @@ foreach ($stmt as $row) {
 include __DIR__ . '/header.php';
 ?>
 <section class="section">
-    <h2>Autoasignación de turnos (Híbrido profesional)</h2>
+    <h2>Autoasignación de turnos (Greedy + LNS)</h2>
     <p>
-        Genera un horario usando <strong>Greedy + Simulated Annealing</strong>.<br>
-        Prueba <strong><?= (int)$INTENTOS ?></strong> horarios distintos y guarda el mejor (según score).<br><br>
-        Reglas: sin solapamientos; profesor por día 0 o 2..6 módulos consecutivos; materia por día hasta 4 módulos (4 como última opción).
+        Objetivo: minimizar módulos faltantes, evitar 4/1 por materia y reducir huecos (“sándwich”) en la grilla diaria.
     </p>
 
     <form method="post" onsubmit="return confirm('Se eliminarán todos los turnos actuales y se generará una grilla nueva. ¿Continuar?');">
-        <button type="submit" name="generar" value="1" class="btn-primary">Generar grilla automática (<?= (int)$INTENTOS ?> intentos)</button>
+        <button type="submit" name="generar" value="1" class="btn-primary">
+            Generar grilla automática (<?= (int)$INTENTOS ?> + LNS)
+        </button>
     </form>
 
     <?php if ($ejecutado): ?>
